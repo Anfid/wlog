@@ -1,5 +1,6 @@
 use crate::schema::{default_project, projects};
-use crate::utils::{prompt, prompt_opt, yn_prompt};
+use crate::trackers;
+use crate::utils::{prompt, yn_prompt};
 use diesel::deserialize::{FromSql, FromSqlRow};
 use diesel::expression::AsExpression;
 use diesel::prelude::*;
@@ -7,6 +8,7 @@ use diesel::serialize::ToSql;
 use diesel::sqlite::Sqlite;
 use eyre::{Result, bail};
 use owo_colors::OwoColorize;
+use std::collections::HashMap;
 
 #[derive(Debug, Copy, Clone, AsExpression, FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::Integer)]
@@ -17,7 +19,6 @@ pub struct ProjectId(pub i32);
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct Project {
     pub id: ProjectId,
-    pub url: String,
     pub name: Option<String>,
 }
 
@@ -44,16 +45,12 @@ pub fn set_default_interactive(conn: &mut SqliteConnection) -> Result<()> {
 }
 
 pub fn create_interactive(conn: &mut SqliteConnection) -> Result<Project> {
-    let project_name = prompt_opt("Project name")?;
-    let project_url = prompt("URL")?;
+    let project_name: String = prompt("Project name")?;
 
-    let msg = if let Some(ref n) = project_name {
-        format!("Create a new project with name \"{n}\" and URL {project_url}?")
-    } else {
-        format!("Create a new project with URL {project_url} and no name?")
-    };
-    if yn_prompt(&msg)? {
-        let pid = create(conn, project_url, project_name)?;
+    if yn_prompt(&format!(
+        "Create a new project with name \"{project_name}\"?"
+    ))? {
+        let pid = create(conn, project_name)?;
         eprintln!("{} New project created", "Success:".green().bold());
         Ok(pid)
     } else {
@@ -67,6 +64,8 @@ pub fn list_all(conn: &mut SqliteConnection) -> Result<()> {
         .find(0)
         .get_result(conn)
         .optional()?;
+    let url_templates: HashMap<i32, String> =
+        trackers::default_url_templates(conn)?.into_iter().collect();
     let mut table = comfy_table::Table::new();
     table.load_preset(crate::utils::TABLE_STYLE);
     table.set_header(vec![" ", "ID", "Name", "URL"]);
@@ -80,15 +79,18 @@ pub fn list_all(conn: &mut SqliteConnection) -> Result<()> {
             mark,
             &project.id.0.to_string(),
             project.name.as_deref().unwrap_or(""),
-            &project.url,
+            url_templates
+                .get(&project.id.0)
+                .map(String::as_str)
+                .unwrap_or(""),
         ]);
     }
     println!("{table}");
     Ok(())
 }
 
-fn create(conn: &mut SqliteConnection, url: String, name: Option<String>) -> Result<Project> {
-    let project = NewProject { url, name };
+fn create(conn: &mut SqliteConnection, name: String) -> Result<Project> {
+    let project = NewProject { name };
     diesel::insert_into(projects::table)
         .values(project)
         .returning(Project::as_select())
@@ -97,7 +99,10 @@ fn create(conn: &mut SqliteConnection, url: String, name: Option<String>) -> Res
 }
 
 fn get_all(conn: &mut SqliteConnection) -> Result<Vec<Project>> {
-    projects::table.load(conn).map_err(Into::into)
+    projects::table
+        .select(Project::as_select())
+        .load(conn)
+        .map_err(Into::into)
 }
 
 fn get_default(conn: &mut SqliteConnection) -> Result<Option<Project>> {
@@ -131,8 +136,7 @@ fn set_default(conn: &mut SqliteConnection, id: ProjectId) -> Result<()> {
 #[diesel(table_name = crate::schema::projects)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct NewProject {
-    url: String,
-    name: Option<String>,
+    name: String,
 }
 
 impl FromSql<diesel::sql_types::Integer, Sqlite> for ProjectId {

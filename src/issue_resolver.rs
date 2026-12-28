@@ -98,6 +98,8 @@ impl fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
+// Used once trackers can be added and edited from the CLI
+#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidateError {
     NameContainsColon,
@@ -193,6 +195,8 @@ pub fn render(tracker: &Tracker, id: &str) -> RenderedIssue {
 /// Checks a tracker definition before it's saved.
 ///
 /// Name uniqueness within the project is up to the caller.
+// Used once trackers can be added and edited from the CLI
+#[cfg_attr(not(test), expect(dead_code))]
 pub fn validate(tracker: &Tracker) -> Result<(), ValidateError> {
     if tracker.name.contains(':') {
         return Err(ValidateError::NameContainsColon);

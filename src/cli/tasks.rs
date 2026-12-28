@@ -1,3 +1,4 @@
+use crate::trackers::ProjectTrackers;
 use crate::{Config, data, issues, projects, tasks};
 use clap::Subcommand;
 use eyre::Result;
@@ -35,13 +36,13 @@ impl TaskCmd {
                 no_issue,
                 name,
             } => {
-                let issue = issue
-                    .map(|input| {
-                        issues::parse(&input, &project).map_err(|e| {
-                            eyre::eyre!("invalid value '{input}' for '--set-issue <ISSUE>': {e}")
-                        })
-                    })
-                    .transpose()?;
+                let issue = match issue {
+                    Some(input) => {
+                        let trackers = ProjectTrackers::load(&mut conn, project.id)?;
+                        Some(issues::parse(&input, &trackers)?)
+                    }
+                    None => None,
+                };
                 let issue = issue.map(Some).or_else(|| no_issue.then_some(None));
                 tasks::update(
                     &mut conn,

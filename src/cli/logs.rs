@@ -1,4 +1,5 @@
 use super::common::{DateArgGroup, PeriodArgGroup, duration_value_parser};
+use crate::trackers::ProjectTrackers;
 use crate::{Config, data, issues, log_entries, projects, tasks};
 use clap::{Args, ValueEnum};
 use eyre::Result;
@@ -13,7 +14,8 @@ pub struct AddLogCmd {
     /// Date
     #[clap(flatten)]
     date: DateArgGroup,
-    /// Link issue number
+    /// Link an issue: an ID or URL accepted by one of the project's trackers,
+    /// optionally prefixed with `<tracker>:`
     #[arg(short, long)]
     issue: Option<String>,
     /// Task name
@@ -90,13 +92,13 @@ impl AddLogCmd {
         let date = self.date.to_date(&config, now)?;
         let project = projects::get_default_or_create_interactive(&mut conn)?;
 
-        let issue = self
-            .issue
-            .map(|input| {
-                issues::parse(&input, &project)
-                    .map_err(|e| eyre::eyre!("invalid value '{input}' for '--issue <ISSUE>': {e}"))
-            })
-            .transpose()?;
+        let issue = match &self.issue {
+            Some(input) => {
+                let trackers = ProjectTrackers::load(&mut conn, project.id)?;
+                Some(issues::parse(input, &trackers)?)
+            }
+            None => None,
+        };
 
         let issue =
             tasks::get_or_create_interactive(&mut conn, &project, issue, self.name.as_deref())?;

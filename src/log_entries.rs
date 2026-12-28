@@ -1,10 +1,11 @@
 use crate::comments;
-use crate::issues;
+use crate::issues::{self, Issue};
 use crate::projects::{Project, ProjectId};
 use crate::schedule;
 use crate::schema::log_entries;
-use crate::schema::tasks;
-use crate::tasks::{Task, TaskId};
+use crate::schema::{tasks, trackers};
+use crate::tasks::{DbTask, Task, TaskId, task_select};
+use crate::trackers::DbTracker;
 use crate::utils::csv_field;
 use diesel::prelude::*;
 use diesel::upsert::excluded;
@@ -23,7 +24,7 @@ pub struct LogEntry {
 pub struct LogEntryExpanded {
     pub task_id: TaskId,
     pub task_name: String,
-    pub issue_number: Option<i32>,
+    pub issue: Option<Issue>,
     pub date: Date,
     pub duration: Duration,
 }
@@ -62,7 +63,7 @@ pub fn show_by_day(
     let rows = merge_entries_and_comments(&entries, &comment_entries);
 
     if format == Format::Csv {
-        print!("{}", csv_by_day(&rows, project));
+        print!("{}", csv_by_day(&rows));
         return Ok(());
     }
 
@@ -74,7 +75,7 @@ pub fn show_by_day(
             DisplayRow::LogEntry(entry) => [
                 entry.date.to_string(),
                 entry.date.weekday().to_string(),
-                fmt_issue_cell(entry, project),
+                fmt_issue_cell(entry),
                 entry.task_name.clone(),
                 entry.duration.to_string(),
             ],
@@ -108,7 +109,7 @@ pub fn show_by_task(
     format: Format,
 ) -> Result<()> {
     let entries = get_by_task_expanded(conn, project.id, period)?;
-    let csv = csv_by_task(&entries, project);
+    let csv = csv_by_task(&entries);
 
     if format == Format::Csv {
         print!("{csv}");
@@ -120,7 +121,7 @@ pub fn show_by_task(
     table.set_header(vec!["Issue", "Task", "Duration"]);
     table.add_rows(entries.iter().map(|entry| {
         [
-            fmt_issue_cell(entry, project),
+            fmt_issue_cell(entry),
             entry.task_name.clone(),
             entry.duration.to_string(),
         ]
@@ -134,8 +135,8 @@ pub fn show_by_task(
 }
 
 /// Issue as shown in tables. Hyperlink escape codes are only emitted to a terminal
-fn fmt_issue_cell(entry: &LogEntryExpanded, project: &Project) -> String {
-    issues::table_cell(entry.issue_number, project, std::io::stdout().is_terminal())
+fn fmt_issue_cell(entry: &LogEntryExpanded) -> String {
+    issues::table_cell(entry.issue.as_ref(), std::io::stdout().is_terminal())
 }
 
 fn fmt_comment(comment: &comments::CommentExpanded) -> String {
@@ -143,13 +144,13 @@ fn fmt_comment(comment: &comments::CommentExpanded) -> String {
 }
 
 /// Invoice format: `[#issue] Name;hours`, only whole hours are counted
-fn csv_by_task(entries: &[LogEntryExpanded], project: &Project) -> String {
+fn csv_by_task(entries: &[LogEntryExpanded]) -> String {
     entries
         .iter()
         .map(|entry| {
             format!(
                 "{};{}\n",
-                csv_field(&csv_task(entry, project)),
+                csv_field(&csv_task(entry)),
                 entry.duration.whole_hours()
             )
         })
@@ -157,15 +158,13 @@ fn csv_by_task(entries: &[LogEntryExpanded], project: &Project) -> String {
 }
 
 /// `date;[#issue] Name;hours`, hours are decimal
-fn csv_by_day(rows: &[DisplayRow], project: &Project) -> String {
+fn csv_by_day(rows: &[DisplayRow]) -> String {
     rows.iter()
         .map(|row| {
             let (date, text, hours) = match row {
-                DisplayRow::LogEntry(entry) => (
-                    entry.date,
-                    csv_task(entry, project),
-                    decimal_hours(entry.duration),
-                ),
+                DisplayRow::LogEntry(entry) => {
+                    (entry.date, csv_task(entry), decimal_hours(entry.duration))
+                }
                 DisplayRow::Comment(comment) => (
                     comment.date,
                     fmt_comment(comment),
@@ -177,9 +176,9 @@ fn csv_by_day(rows: &[DisplayRow], project: &Project) -> String {
         .collect()
 }
 
-fn csv_task(entry: &LogEntryExpanded, project: &Project) -> String {
-    match entry.issue_number {
-        Some(n) => format!("{} {}", issues::render(n, project).text, entry.task_name),
+fn csv_task(entry: &LogEntryExpanded) -> String {
+    match &entry.issue {
+        Some(issue) => format!("{} {}", issues::render(issue).text, entry.task_name),
         None => entry.task_name.clone(),
     }
 }
@@ -199,7 +198,7 @@ pub fn get_by_day_expanded(
     period: Option<&Period>,
 ) -> Result<Vec<LogEntryExpanded>> {
     let mut query = log_entries::table
-        .inner_join(tasks::table)
+        .inner_join(tasks::table.left_join(trackers::table))
         .filter(tasks::project_id.eq(project.0))
         .into_boxed();
     if let Some(period) = period {
@@ -208,10 +207,13 @@ pub fn get_by_day_expanded(
             .filter(log_entries::date.le(period.to));
     }
     query
-        .select((DbLogEntry::as_select(), Task::as_select()))
+        .select((DbLogEntry::as_select(), task_select()))
         .order_by(log_entries::date)
-        .load_iter::<(DbLogEntry, Task), _>(conn)?
-        .map(|res| res.map(Into::into).map_err(Into::into))
+        .load_iter::<(DbLogEntry, (DbTask, Option<DbTracker>)), _>(conn)?
+        .map(|row| {
+            let (log, task) = row?;
+            Ok(LogEntryExpanded::from((log, Task::try_from(task)?)))
+        })
         .collect()
 }
 
@@ -221,7 +223,7 @@ pub fn get_by_task_expanded(
     period: Option<&Period>,
 ) -> Result<Vec<LogEntryExpanded>> {
     let mut query = log_entries::table
-        .inner_join(tasks::table)
+        .inner_join(tasks::table.left_join(trackers::table))
         .filter(tasks::project_id.eq(project.0))
         .into_boxed();
     if let Some(period) = period {
@@ -230,11 +232,12 @@ pub fn get_by_task_expanded(
             .filter(log_entries::date.le(period.to));
     }
     query
-        .select((DbLogEntry::as_select(), Task::as_select()))
+        .select((DbLogEntry::as_select(), task_select()))
         .order_by(log_entries::date)
-        .load_iter::<(DbLogEntry, Task), _>(conn)?
+        .load_iter::<(DbLogEntry, (DbTask, Option<DbTracker>)), _>(conn)?
         .try_fold(Vec::<LogEntryExpanded>::new(), |mut acc, entry| {
             let (log, task) = entry?;
+            let task = Task::try_from(task)?;
             if let Some(el) = acc.iter_mut().find(|el| el.task_id == log.task_id) {
                 el.duration += Duration::minutes(log.duration_minutes as i64);
             } else {
@@ -327,7 +330,7 @@ impl From<(DbLogEntry, Task)> for LogEntryExpanded {
         Self {
             task_id: task.id,
             task_name: task.name,
-            issue_number: task.issue,
+            issue: task.issue,
             date: log.date,
             duration: Duration::minutes(log.duration_minutes as i64),
         }
@@ -339,19 +342,13 @@ mod tests {
     use super::*;
     use time::Month;
 
-    fn project() -> Project {
-        Project {
-            id: ProjectId(1),
-            url: "https://github.com/o/r".to_string(),
-            name: None,
-        }
-    }
+    use crate::issues::test_support::github_issue;
 
-    fn entry(day: u8, issue: Option<i32>, name: &str, minutes: i64) -> LogEntryExpanded {
+    fn entry(day: u8, issue: Option<&str>, name: &str, minutes: i64) -> LogEntryExpanded {
         LogEntryExpanded {
             task_id: TaskId(1),
             task_name: name.to_string(),
-            issue_number: issue,
+            issue: issue.map(github_issue),
             date: Date::from_calendar_date(2026, Month::December, day).unwrap(),
             duration: Duration::minutes(minutes),
         }
@@ -368,34 +365,65 @@ mod tests {
     #[test]
     fn by_task_csv() {
         let entries = [
-            entry(1, Some(123), "Name", 7 * 60 + 30),
+            entry(1, Some("123"), "Name", 7 * 60 + 30),
             entry(1, None, "No issue, plain", 60),
-            entry(1, Some(1), "a;b", 60),
+            entry(1, Some("1"), "a;b", 60),
             entry(1, None, "say \"hi\"", 0),
         ];
         assert_eq!(
-            csv_by_task(&entries, &project()),
+            csv_by_task(&entries),
             "[#123] Name;7\n\
              No issue, plain;1\n\
              \"[#1] a;b\";1\n\
              \"say \"\"hi\"\"\";0\n"
         );
-        assert_eq!(csv_by_task(&[], &project()), "");
+        assert_eq!(csv_by_task(&[]), "");
     }
 
     #[test]
     fn by_day_csv() {
         let entries = [
-            entry(1, Some(123), "Name", 7 * 60 + 30),
+            entry(1, Some("123"), "Name", 7 * 60 + 30),
             entry(3, None, "Other", 8 * 60),
         ];
         let comments = [comment(1, "text", Some(30)), comment(2, "two\nlines", None)];
         assert_eq!(
-            csv_by_day(&merge_entries_and_comments(&entries, &comments), &project()),
+            csv_by_day(&merge_entries_and_comments(&entries, &comments)),
             "2026-12-01;[#123] Name;7.5\n\
              2026-12-01;~ text ~;0.5\n\
              2026-12-02;\"~ two\nlines ~\";\n\
              2026-12-03;Other;8\n"
+        );
+    }
+
+    #[test]
+    fn linear_csv() {
+        let linear = crate::issue_resolver::Tracker::new(
+            "linear".to_owned(),
+            "https://linear.app/acme/issue/{id}".to_owned(),
+            Some(r"(?i)([a-z][a-z0-9]*-\d+)".to_owned()),
+            None,
+        );
+        let entries = [
+            LogEntryExpanded {
+                issue: Some(Issue {
+                    tracker_id: crate::trackers::TrackerId(2),
+                    tracker: linear,
+                    id: "ENG-123".to_owned(),
+                }),
+                ..entry(1, None, "Name", 90)
+            },
+            entry(2, Some("7"), "Other", 60),
+        ];
+        assert_eq!(
+            csv_by_task(&entries),
+            "ENG-123 Name;1\n\
+             [#7] Other;1\n"
+        );
+        assert_eq!(
+            csv_by_day(&merge_entries_and_comments(&entries, &[])),
+            "2026-12-01;ENG-123 Name;1.5\n\
+             2026-12-02;[#7] Other;1\n"
         );
     }
 
