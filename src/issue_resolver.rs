@@ -117,7 +117,10 @@ impl fmt::Display for ValidateError {
             }
             Self::InvalidRegex(error) => write!(f, "Invalid tracker ID regex: {error}"),
             Self::RetiredDefault => {
-                write!(f, "A retired tracker (one without an ID regex) can't be the default")
+                write!(
+                    f,
+                    "A retired tracker (one without an ID regex) can't be the default"
+                )
             }
         }
     }
@@ -215,6 +218,12 @@ pub fn validate(tracker: &Tracker) -> Result<(), ValidateError> {
         return Err(ValidateError::RetiredDefault);
     }
     Ok(())
+}
+
+/// Whether the tracker's regex still accepts a stored canonical ID and extracts that same ID
+/// from it. A retired tracker or an invalid regex accepts nothing.
+pub fn matches_stored_id(tracker: &Tracker, id: &str) -> bool {
+    matches!(tracker.match_id(id), Ok(Some(matched)) if matched == id)
 }
 
 /// Compiles a user regex so that it only matches the whole input.
@@ -485,5 +494,29 @@ mod tests {
             validate(&default_tracker("a", None)),
             Err(ValidateError::RetiredDefault)
         );
+    }
+
+    #[test]
+    fn stored_id_matching() {
+        let data = [
+            (Some(r"#?(\d+)"), "123", true),
+            (Some(LINEAR_REGEX), "ENG-123", true),
+            (Some(r"[a-z]+-\d+"), "ENG-123", false),
+            (Some(r"(?i)[a-z]+-\d+"), "ENG-123", true),
+            (Some(r"\d+"), "ENG-123", false),
+            // Matches, but extracts a different ID
+            (Some(r"(\d)\d*"), "123", false),
+            (Some(r"ENG-(\d+)"), "ENG-123", false),
+            (Some("("), "123", false),
+            (None, "123", false),
+        ];
+        for (id_regex, id, expected) in data {
+            let tracker = tracker("t", id_regex);
+            assert_eq!(
+                matches_stored_id(&tracker, id),
+                expected,
+                "regex: {id_regex:?}, id: {id}"
+            );
+        }
     }
 }

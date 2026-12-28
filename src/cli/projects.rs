@@ -1,6 +1,6 @@
 use super::common::{date_value_parser, weekday_value_parser};
-use crate::schedule::{ScheduleLog, WeekBasedSchedule};
 use crate::issue_resolver::Tracker;
+use crate::schedule::{ScheduleLog, WeekBasedSchedule};
 use crate::{Config, data, projects, schedule, trackers};
 use clap::Subcommand;
 use eyre::{Result, bail};
@@ -31,8 +31,8 @@ pub enum TrackerCmd {
         url: String,
         /// Regex that must match the whole issue input. Capture group 1, if any, is the
         /// issue ID. Without it the tracker is retired and accepts no input
-        #[arg(long)]
-        id: Option<String>,
+        #[arg(long, value_name = "REGEX")]
+        id_regex: Option<String>,
         /// Issue display template [default: {id}]
         #[arg(long)]
         display: Option<String>,
@@ -42,6 +42,35 @@ pub enum TrackerCmd {
     },
     /// List issue trackers
     List,
+    /// Change an issue tracker. Tasks are never changed, so a new URL template changes the
+    /// links of all the tracker's issues
+    Edit {
+        /// Current name of the tracker
+        name: String,
+        /// New name
+        #[arg(long = "name", value_name = "NAME")]
+        new_name: Option<String>,
+        /// New issue URL template, `{id}` is replaced with the issue ID
+        #[arg(long)]
+        url: Option<String>,
+        /// New ID regex. An empty regex retires the tracker, a regex on a retired tracker
+        /// makes it active again
+        #[arg(long, value_name = "REGEX", conflicts_with = "retire")]
+        id_regex: Option<String>,
+        /// New issue display template
+        #[arg(long)]
+        display: Option<String>,
+        /// Make this the default tracker, replacing the previous one
+        #[arg(long)]
+        default: bool,
+        /// Retire the tracker: it accepts no new issues, but its tasks still show and link
+        #[arg(long)]
+        retire: bool,
+    },
+    /// Make an issue tracker the default, replacing the previous one
+    Default { name: String },
+    /// Remove an issue tracker that no task links to
+    Remove { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -92,14 +121,14 @@ impl TrackerCmd {
             TrackerCmd::Add {
                 name,
                 url,
-                id,
+                id_regex,
                 display,
                 default,
             } => {
-                let retired = id.is_none();
+                let retired = id_regex.is_none();
                 let tracker = Tracker {
                     is_default: default,
-                    ..Tracker::new(name, url, id, display)
+                    ..Tracker::new(name, url, id_regex, display)
                 };
                 trackers::add(conn, project, &tracker)?;
                 eprintln!(
@@ -116,8 +145,84 @@ impl TrackerCmd {
                 Ok(())
             }
             TrackerCmd::List => trackers::list(conn, project),
+            TrackerCmd::Edit {
+                name,
+                new_name,
+                url,
+                id_regex,
+                display,
+                default,
+                retire,
+            } => {
+                let changes = trackers::TrackerChanges {
+                    name: new_name,
+                    url_template: url,
+                    id_regex: if retire {
+                        Some(None)
+                    } else {
+                        id_regex.map(|id_regex| Some(id_regex).filter(|r| !r.is_empty()))
+                    },
+                    display_template: display,
+                    make_default: default,
+                };
+                if changes.name.is_none()
+                    && changes.url_template.is_none()
+                    && changes.id_regex.is_none()
+                    && changes.display_template.is_none()
+                    && !changes.make_default
+                {
+                    bail!("Nothing to change, pass at least one option");
+                }
+                let new_name = changes.name.clone().unwrap_or(name.clone());
+                let outcome = trackers::edit(conn, project, &name, changes)?;
+                eprintln!("{} Tracker '{}' updated", "Success:".green().bold(), name);
+                print_edit_warnings(&new_name, &outcome);
+                Ok(())
+            }
+            TrackerCmd::Default { name } => {
+                let changes = trackers::TrackerChanges {
+                    make_default: true,
+                    ..Default::default()
+                };
+                trackers::edit(conn, project, &name, changes)?;
+                eprintln!(
+                    "{} Tracker '{}' is now the default",
+                    "Success:".green().bold(),
+                    name
+                );
+                Ok(())
+            }
+            TrackerCmd::Remove { name } => {
+                let was_default = trackers::remove(conn, project, &name)?;
+                eprintln!("{} Tracker '{}' removed", "Success:".green().bold(), name);
+                if was_default {
+                    print_no_default_warning();
+                }
+                Ok(())
+            }
         }
     }
+}
+
+fn print_edit_warnings(name: &str, outcome: &trackers::EditOutcome) {
+    if outcome.unmatched_ids > 0 {
+        eprintln!(
+            "{} {} stored issue ID(s) on tracker '{}' don't match the new ID regex",
+            "Warning:".yellow().bold(),
+            outcome.unmatched_ids,
+            name
+        );
+    }
+    if outcome.default_cleared {
+        print_no_default_warning();
+    }
+}
+
+fn print_no_default_warning() {
+    eprintln!(
+        "{} The project now has no default tracker",
+        "Warning:".yellow().bold()
+    );
 }
 
 impl ScheduleCmd {

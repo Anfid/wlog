@@ -2,7 +2,7 @@
 
 use crate::issue_resolver::{self, Tracker};
 use crate::projects::ProjectId;
-use crate::schema::trackers;
+use crate::schema::{tasks, trackers};
 use diesel::deserialize::{FromSql, FromSqlRow};
 use diesel::expression::AsExpression;
 use diesel::prelude::*;
@@ -102,6 +102,134 @@ pub fn add(conn: &mut SqliteConnection, project: ProjectId, tracker: &Tracker) -
             ))
             .execute(conn)?;
         Ok(())
+    })
+}
+
+/// Changes to apply to a tracker. `None` leaves a field unchanged
+#[derive(Debug, Default)]
+pub struct TrackerChanges {
+    pub name: Option<String>,
+    pub url_template: Option<String>,
+    /// `Some(None)` retires the tracker
+    pub id_regex: Option<Option<String>>,
+    pub display_template: Option<String>,
+    pub make_default: bool,
+}
+
+#[derive(Debug)]
+pub struct EditOutcome {
+    /// Stored issue IDs on the tracker that a newly set regex no longer matches
+    pub unmatched_ids: usize,
+    /// The tracker was the default and was retired
+    pub default_cleared: bool,
+}
+
+/// Finds a tracker of a project by name
+fn find(
+    conn: &mut SqliteConnection,
+    project: ProjectId,
+    name: &str,
+) -> Result<(TrackerId, Tracker)> {
+    let tracker = trackers::table
+        .filter(trackers::project_id.eq(project.0))
+        .filter(trackers::name.eq(name))
+        .select(DbTracker::as_select())
+        .first(conn)
+        .optional()?;
+    match tracker {
+        Some(tracker) => Ok(tracker.into_parts()),
+        None => bail!("Project has no tracker named '{name}'"),
+    }
+}
+
+/// Edits a tracker of a project. Tasks are never changed.
+///
+/// Becoming the default replaces the previous default, and retiring the default leaves the
+/// project without one
+pub fn edit(
+    conn: &mut SqliteConnection,
+    project: ProjectId,
+    name: &str,
+    changes: TrackerChanges,
+) -> Result<EditOutcome> {
+    conn.immediate_transaction(|conn| {
+        let (id, old) = find(conn, project, name)?;
+        let regex_set = matches!(changes.id_regex, Some(Some(_)));
+        let id_regex = changes.id_regex.unwrap_or_else(|| old.id_regex.clone());
+        // Retiring the default clears it, but asking for a retired default fails validation
+        let is_default = changes.make_default || (old.is_default && id_regex.is_some());
+        let new = Tracker {
+            name: changes.name.unwrap_or_else(|| old.name.clone()),
+            url_template: changes
+                .url_template
+                .unwrap_or_else(|| old.url_template.clone()),
+            id_regex,
+            display_template: changes
+                .display_template
+                .unwrap_or_else(|| old.display_template.clone()),
+            is_default,
+        };
+        issue_resolver::validate(&new)?;
+
+        if new.name != old.name {
+            let name_taken = diesel::select(diesel::dsl::exists(
+                trackers::table
+                    .filter(trackers::project_id.eq(project.0))
+                    .filter(trackers::name.eq(&new.name)),
+            ))
+            .get_result(conn)?;
+            if name_taken {
+                bail!("Project already has a tracker named '{}'", new.name);
+            }
+        }
+        if new.is_default && !old.is_default {
+            diesel::update(trackers::table.filter(trackers::project_id.eq(project.0)))
+                .set(trackers::is_default.eq(false))
+                .execute(conn)?;
+        }
+        diesel::update(trackers::table.find(id))
+            .set((
+                trackers::name.eq(&new.name),
+                trackers::url_template.eq(&new.url_template),
+                trackers::id_regex.eq(&new.id_regex),
+                trackers::display_template.eq(&new.display_template),
+                trackers::is_default.eq(new.is_default),
+            ))
+            .execute(conn)?;
+
+        let unmatched_ids = if regex_set {
+            let ids: Vec<Option<String>> = tasks::table
+                .filter(tasks::tracker_id.eq(id))
+                .select(tasks::issue)
+                .distinct()
+                .load(conn)?;
+            ids.iter()
+                .flatten()
+                .filter(|stored| !issue_resolver::matches_stored_id(&new, stored))
+                .count()
+        } else {
+            0
+        };
+        Ok(EditOutcome {
+            unmatched_ids,
+            default_cleared: old.is_default && !new.is_default,
+        })
+    })
+}
+
+/// Removes a tracker that no task links to. Returns whether it was the default
+pub fn remove(conn: &mut SqliteConnection, project: ProjectId, name: &str) -> Result<bool> {
+    conn.immediate_transaction(|conn| {
+        let (id, tracker) = find(conn, project, name)?;
+        let linked: i64 = tasks::table
+            .filter(tasks::tracker_id.eq(id))
+            .count()
+            .get_result(conn)?;
+        if linked > 0 {
+            bail!("Tracker '{name}' can't be removed: {linked} task(s) link to it");
+        }
+        diesel::delete(trackers::table.find(id)).execute(conn)?;
+        Ok(tracker.is_default)
     })
 }
 
