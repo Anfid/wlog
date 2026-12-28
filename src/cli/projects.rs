@@ -29,8 +29,9 @@ pub enum TrackerCmd {
         /// Issue URL template, `{id}` is replaced with the issue ID
         #[arg(long)]
         url: String,
-        /// Regex that must match the whole issue input. Capture group 1, if any, is the
-        /// issue ID. Without it the tracker is retired and accepts no input
+        /// Regex that must match the whole issue input. The first capture group that took part
+        /// in the match is the issue ID, or the whole match if none did; use `(?:...)` for
+        /// other groups. Without it the tracker is retired and accepts no input
         #[arg(long, value_name = "REGEX")]
         id_regex: Option<String>,
         /// Issue display template [default: {id}]

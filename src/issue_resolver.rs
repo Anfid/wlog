@@ -43,7 +43,15 @@ impl Tracker {
         })?;
         let id = regex
             .captures(input)
-            .and_then(|captures| captures.get(1).or_else(|| captures.get(0)))
+            .and_then(|captures| {
+                // The first group that took part in the match, or else the whole match
+                captures
+                    .iter()
+                    .skip(1)
+                    .flatten()
+                    .next()
+                    .or_else(|| captures.get(0))
+            })
             .map(|id| id.as_str().to_uppercase())
             // An empty ID can't identify an issue
             .filter(|id| !id.is_empty());
@@ -397,9 +405,11 @@ mod tests {
         let data = [
             // No capture group, the whole match is the ID
             (r"#\d+", "#12", Some("#12")),
-            // Group 1 didn't take part in the match
+            // No group took part in the match
             (r"#(\d+)|[a-z]+", "abc", Some("ABC")),
-            // Only group 1 is used
+            // The first group that took part is the ID
+            (r"#(\d+)|\[(\d+)\]", "[12]", Some("12")),
+            // Only the first group that took part is used
             (r"(\w+)-(\d+)", "a-1", Some("A")),
             // Anchors apply to every alternative
             (r"a|ab", "ab", Some("AB")),
@@ -410,6 +420,8 @@ mod tests {
             // An empty ID is never accepted
             (r"\d*", "", None),
             (r"#(\d*)", "#", None),
+            // Even when a later group isn't empty
+            (r"(\d*)(\d+)", "5", None),
         ];
         for (id_regex, input, expected) in data {
             let trackers = [tracker("t", Some(id_regex))];
@@ -418,6 +430,40 @@ mod tests {
                 .ok_or(ResolveErrorKind::NoMatch);
             assert_resolves(&trackers, &[(input, expected)]);
         }
+    }
+
+    #[test]
+    fn resolve_alternatives_with_own_groups() {
+        // Each form of a GitHub issue has its own branch and capture group
+        let id_regex = r"(?i)https://github\.com/acme/app/(?:issues|pull)/(\d+)(?:[/?#].*)?|\[#(\d+)\]|#?(\d+)";
+        let trackers = [default_tracker("github", Some(id_regex))];
+        let data = [
+            ("123", Ok(("github", "123"))),
+            ("#123", Ok(("github", "123"))),
+            ("[#123]", Ok(("github", "123"))),
+            (
+                "https://github.com/acme/app/issues/123",
+                Ok(("github", "123")),
+            ),
+            (
+                "https://github.com/Acme/App/pull/123/files",
+                Ok(("github", "123")),
+            ),
+            (
+                "https://github.com/acme/app/issues/123#issuecomment-9",
+                Ok(("github", "123")),
+            ),
+            // Brackets come in pairs, and only URLs take trailing text
+            ("[123]", Err(ResolveErrorKind::NoMatch)),
+            ("[#123", Err(ResolveErrorKind::NoMatch)),
+            ("#123]", Err(ResolveErrorKind::NoMatch)),
+            ("123/foo", Err(ResolveErrorKind::NoMatch)),
+            (
+                "https://github.com/other/app/issues/123",
+                Err(ResolveErrorKind::NoMatch),
+            ),
+        ];
+        assert_resolves(&trackers, &data);
     }
 
     #[test]
@@ -507,6 +553,9 @@ mod tests {
             // Matches, but extracts a different ID
             (Some(r"(\d)\d*"), "123", false),
             (Some(r"ENG-(\d+)"), "ENG-123", false),
+            (Some(r"#(\d+)|(\d)\d*"), "123", false),
+            // Same extraction as resolve: the first group that took part
+            (Some(r"\[#(\d+)\]|#?(\d+)"), "123", true),
             (Some("("), "123", false),
             (None, "123", false),
         ];
