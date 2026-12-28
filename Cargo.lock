@@ -3921,6 +3921,7 @@ dependencies = [
  "directories",
  "eyre",
  "owo-colors",
+ "regex",
  "rustyline",
  "serde",
  "skim",

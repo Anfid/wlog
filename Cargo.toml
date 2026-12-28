@@ -14,6 +14,7 @@ diesel = { version = "2.2.6", features = ["sqlite", "time", "returning_clauses_f
 diesel_migrations = { version = "2.2.0", features = ["sqlite"] }
 directories = "5.0.1"
 owo-colors = "4.1.0"
+regex = "1.12.3"
 rustyline = "15.0.0"
 serde = "1.0.216"
 skim = "4.3.0"

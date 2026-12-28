@@ -5,6 +5,9 @@ mod cli;
 mod comments;
 mod config;
 mod data;
+// Not wired into the CLI yet
+#[cfg_attr(not(test), expect(dead_code))]
+mod issue_resolver;
 mod issues;
 mod log_entries;
 mod projects;
