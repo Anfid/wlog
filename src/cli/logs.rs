@@ -55,7 +55,7 @@ pub enum OutputFormat {
     Auto,
     /// Human-readable table
     Table,
-    /// Semicolon-separated values without a header
+    /// Delimited values without a header, using the number format of the system locale
     Csv,
 }
 

@@ -7,6 +7,7 @@ mod config;
 mod data;
 mod issue_resolver;
 mod issues;
+mod locale;
 mod log_entries;
 mod projects;
 mod schedule;

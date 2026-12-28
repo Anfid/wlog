@@ -1,7 +1,6 @@
 use console::Term;
 use eyre::{Error, Result, bail};
 use owo_colors::OwoColorize;
-use std::borrow::Cow;
 use std::str::FromStr;
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -78,11 +77,44 @@ where
     }
 }
 
-/// Quotes the field only if it contains characters that would break a `;`-separated row
-pub fn csv_field(field: &str) -> Cow<'_, str> {
-    if field.contains([';', '"', '\n', '\r']) {
-        Cow::Owned(format!("\"{}\"", field.replace('"', "\"\"")))
-    } else {
-        Cow::Borrowed(field)
+/// Rows without a header, fields quoted only when needed
+pub fn to_csv<R, F>(rows: impl IntoIterator<Item = R>, delimiter: u8) -> Result<String>
+where
+    R: IntoIterator<Item = F>,
+    F: AsRef<[u8]>,
+{
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(delimiter)
+        .terminator(csv::Terminator::Any(b'\n'))
+        .from_writer(Vec::new());
+    rows.into_iter()
+        .try_for_each(|row| writer.write_record(row))?;
+    Ok(String::from_utf8(writer.into_inner()?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_layout() {
+        assert_eq!(to_csv([["a", "b"], ["c", ""]], b';').unwrap(), "a;b\nc;\n");
+        assert_eq!(to_csv(Vec::<[&str; 2]>::new(), b';').unwrap(), "");
+    }
+
+    #[test]
+    fn csv_quoting_triggers() {
+        let data = [
+            ("a;b", b';', "\"a;b\"\n"),
+            ("a;b", b',', "a;b\n"),
+            ("7,5", b',', "\"7,5\"\n"),
+            ("7,5", b';', "7,5\n"),
+            ("say \"hi\"", b';', "\"say \"\"hi\"\"\"\n"),
+            ("two\nlines", b';', "\"two\nlines\"\n"),
+            ("two\rlines", b';', "\"two\rlines\"\n"),
+        ];
+        for (field, delimiter, expected) in data {
+            assert_eq!(to_csv([[field]], delimiter).unwrap(), expected);
+        }
     }
 }

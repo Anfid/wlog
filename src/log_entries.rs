@@ -1,12 +1,13 @@
 use crate::comments;
 use crate::issues::{self, Issue};
+use crate::locale::NumberFormat;
 use crate::projects::{Project, ProjectId};
 use crate::schedule;
 use crate::schema::log_entries;
 use crate::schema::{tasks, trackers};
 use crate::tasks::{DbTask, Task, TaskId, task_select};
 use crate::trackers::DbTracker;
-use crate::utils::csv_field;
+use crate::utils::to_csv;
 use diesel::prelude::*;
 use diesel::upsert::excluded;
 use eyre::Result;
@@ -63,7 +64,7 @@ pub fn show_by_day(
     let rows = merge_entries_and_comments(&entries, &comment_entries);
 
     if format == Format::Csv {
-        print!("{}", csv_by_day(&rows));
+        print!("{}", csv_by_day(&rows, &NumberFormat::system())?);
         return Ok(());
     }
 
@@ -109,7 +110,7 @@ pub fn show_by_task(
     format: Format,
 ) -> Result<()> {
     let entries = get_by_task_expanded(conn, project.id, period)?;
-    let csv = csv_by_task(&entries);
+    let csv = csv_by_task(&entries, &NumberFormat::system())?;
 
     if format == Format::Csv {
         print!("{csv}");
@@ -143,37 +144,39 @@ fn fmt_comment(comment: &comments::CommentExpanded) -> String {
     format!("~ {} ~", comment.text)
 }
 
-/// Invoice format: `[#issue] Name;hours`, only whole hours are counted
-fn csv_by_task(entries: &[LogEntryExpanded]) -> String {
-    entries
-        .iter()
-        .map(|entry| {
-            format!(
-                "{};{}\n",
-                csv_field(&csv_task(entry)),
-                entry.duration.whole_hours()
-            )
-        })
-        .collect()
+/// Invoice format: `[#issue] Name` and decimal hours
+fn csv_by_task(entries: &[LogEntryExpanded], number_format: &NumberFormat) -> Result<String> {
+    to_csv(
+        entries.iter().map(|entry| {
+            [
+                csv_task(entry),
+                decimal_hours(entry.duration, number_format),
+            ]
+        }),
+        number_format.list,
+    )
 }
 
-/// `date;[#issue] Name;hours`, hours are decimal
-fn csv_by_day(rows: &[DisplayRow]) -> String {
-    rows.iter()
-        .map(|row| {
-            let (date, text, hours) = match row {
-                DisplayRow::LogEntry(entry) => {
-                    (entry.date, csv_task(entry), decimal_hours(entry.duration))
-                }
-                DisplayRow::Comment(comment) => (
-                    comment.date,
-                    fmt_comment(comment),
-                    comment.duration.map(decimal_hours).unwrap_or_default(),
-                ),
-            };
-            format!("{date};{};{hours}\n", csv_field(&text))
-        })
-        .collect()
+/// Date, `[#issue] Name` and decimal hours
+fn csv_by_day(rows: &[DisplayRow], number_format: &NumberFormat) -> Result<String> {
+    to_csv(
+        rows.iter().map(|row| match row {
+            DisplayRow::LogEntry(entry) => [
+                entry.date.to_string(),
+                csv_task(entry),
+                decimal_hours(entry.duration, number_format),
+            ],
+            DisplayRow::Comment(comment) => [
+                comment.date.to_string(),
+                fmt_comment(comment),
+                comment
+                    .duration
+                    .map(|duration| decimal_hours(duration, number_format))
+                    .unwrap_or_default(),
+            ],
+        }),
+        number_format.list,
+    )
 }
 
 fn csv_task(entry: &LogEntryExpanded) -> String {
@@ -183,13 +186,12 @@ fn csv_task(entry: &LogEntryExpanded) -> String {
     }
 }
 
-/// Hours rounded to at most 2 decimal places, without trailing zeros
-fn decimal_hours(duration: Duration) -> String {
+/// Hours rounded to at most 2 decimal places, without trailing zeros.
+/// Written in the user's locale, as spreadsheets parse numbers with it
+fn decimal_hours(duration: Duration, number_format: &NumberFormat) -> String {
     let hours = format!("{:.2}", duration.whole_minutes() as f64 / 60.0);
-    hours
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    let hours = hours.trim_end_matches('0').trim_end_matches('.');
+    number_format.localize(hours)
 }
 
 pub fn get_by_day_expanded(
@@ -362,22 +364,38 @@ mod tests {
         }
     }
 
+    fn dot() -> NumberFormat {
+        NumberFormat {
+            decimal: ".".to_owned(),
+            zero_digit: '0',
+            list: b',',
+        }
+    }
+
+    fn comma() -> NumberFormat {
+        NumberFormat {
+            decimal: ",".to_owned(),
+            zero_digit: '0',
+            list: b';',
+        }
+    }
+
     #[test]
     fn by_task_csv() {
         let entries = [
             entry(1, Some("123"), "Name", 7 * 60 + 30),
-            entry(1, None, "No issue, plain", 60),
-            entry(1, Some("1"), "a;b", 60),
-            entry(1, None, "say \"hi\"", 0),
+            entry(1, None, "No issue", 60),
         ];
         assert_eq!(
-            csv_by_task(&entries),
-            "[#123] Name;7\n\
-             No issue, plain;1\n\
-             \"[#1] a;b\";1\n\
-             \"say \"\"hi\"\"\";0\n"
+            csv_by_task(&entries, &dot()).unwrap(),
+            "[#123] Name,7.5\n\
+             No issue,1\n"
         );
-        assert_eq!(csv_by_task(&[]), "");
+        assert_eq!(
+            csv_by_task(&entries, &comma()).unwrap(),
+            "[#123] Name;7,5\n\
+             No issue;1\n"
+        );
     }
 
     #[test]
@@ -386,12 +404,20 @@ mod tests {
             entry(1, Some("123"), "Name", 7 * 60 + 30),
             entry(3, None, "Other", 8 * 60),
         ];
-        let comments = [comment(1, "text", Some(30)), comment(2, "two\nlines", None)];
+        let comments = [comment(1, "text", Some(30)), comment(2, "none", None)];
+        let rows = merge_entries_and_comments(&entries, &comments);
         assert_eq!(
-            csv_by_day(&merge_entries_and_comments(&entries, &comments)),
-            "2026-12-01;[#123] Name;7.5\n\
-             2026-12-01;~ text ~;0.5\n\
-             2026-12-02;\"~ two\nlines ~\";\n\
+            csv_by_day(&rows, &dot()).unwrap(),
+            "2026-12-01,[#123] Name,7.5\n\
+             2026-12-01,~ text ~,0.5\n\
+             2026-12-02,~ none ~,\n\
+             2026-12-03,Other,8\n"
+        );
+        assert_eq!(
+            csv_by_day(&rows, &comma()).unwrap(),
+            "2026-12-01;[#123] Name;7,5\n\
+             2026-12-01;~ text ~;0,5\n\
+             2026-12-02;~ none ~;\n\
              2026-12-03;Other;8\n"
         );
     }
@@ -416,14 +442,14 @@ mod tests {
             entry(2, Some("7"), "Other", 60),
         ];
         assert_eq!(
-            csv_by_task(&entries),
-            "ENG-123 Name;1\n\
-             [#7] Other;1\n"
+            csv_by_task(&entries, &dot()).unwrap(),
+            "ENG-123 Name,1.5\n\
+             [#7] Other,1\n"
         );
         assert_eq!(
-            csv_by_day(&merge_entries_and_comments(&entries, &[])),
-            "2026-12-01;ENG-123 Name;1.5\n\
-             2026-12-02;[#7] Other;1\n"
+            csv_by_day(&merge_entries_and_comments(&entries, &[]), &dot()).unwrap(),
+            "2026-12-01,ENG-123 Name,1.5\n\
+             2026-12-02,[#7] Other,1\n"
         );
     }
 
@@ -439,7 +465,9 @@ mod tests {
             (6000, "100"),
         ];
         for (minutes, expected) in data {
-            assert_eq!(decimal_hours(Duration::minutes(minutes)), expected);
+            assert_eq!(decimal_hours(Duration::minutes(minutes), &dot()), expected);
         }
+        assert_eq!(decimal_hours(Duration::minutes(75), &comma()), "1,25");
+        assert_eq!(decimal_hours(Duration::minutes(60), &comma()), "1");
     }
 }
