@@ -4,10 +4,11 @@ use crate::schedule;
 use crate::schema::log_entries;
 use crate::schema::tasks;
 use crate::tasks::{Task, TaskId};
-use crate::utils::fmt_issue_linked;
+use crate::utils::{csv_field, fmt_issue_linked};
 use diesel::prelude::*;
 use diesel::upsert::excluded;
 use eyre::Result;
+use std::io::IsTerminal;
 use time::{Date, Duration};
 
 #[derive(Debug)]
@@ -31,6 +32,12 @@ pub struct Period {
     pub to: Date,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Table,
+    Csv,
+}
+
 pub fn add_log(conn: &mut SqliteConnection, project: ProjectId, entry: LogEntry) -> Result<()> {
     schedule::log(conn, project, entry.date)?;
     new_log(conn, entry.into())
@@ -41,6 +48,7 @@ pub fn show_by_day(
     project: &Project,
     period: Option<&Period>,
     show_comments: bool,
+    format: Format,
 ) -> Result<()> {
     let entries = get_by_day_expanded(conn, project.id, period)?;
 
@@ -52,6 +60,11 @@ pub fn show_by_day(
 
     let rows = merge_entries_and_comments(&entries, &comment_entries);
 
+    if format == Format::Csv {
+        print!("{}", csv_by_day(&rows));
+        return Ok(());
+    }
+
     let mut table = comfy_table::Table::new();
     table.load_preset(crate::utils::TABLE_STYLE);
     table.set_header(["Date", "Weekday", "Issue", "Task", "Duration"]);
@@ -60,10 +73,7 @@ pub fn show_by_day(
             DisplayRow::LogEntry(entry) => [
                 entry.date.to_string(),
                 entry.date.weekday().to_string(),
-                entry
-                    .issue_number
-                    .map(|n| fmt_issue_linked(n, &project.url))
-                    .unwrap_or_else(|| "-".to_string()),
+                fmt_issue_cell(entry, project),
                 entry.task_name.clone(),
                 entry.duration.to_string(),
             ],
@@ -71,7 +81,7 @@ pub fn show_by_day(
                 comment.date.to_string(),
                 comment.date.weekday().to_string(),
                 "-".to_string(),
-                format!("~ {} ~", comment.text),
+                fmt_comment(comment),
                 comment
                     .duration
                     .map(|d| d.to_string())
@@ -94,49 +104,94 @@ pub fn show_by_task(
     conn: &mut SqliteConnection,
     project: &Project,
     period: Option<&Period>,
-    csv_to_clipboard: bool,
+    format: Format,
 ) -> Result<()> {
     let entries = get_by_task_expanded(conn, project.id, period)?;
+    let csv = csv_by_task(&entries);
+
+    if format == Format::Csv {
+        print!("{csv}");
+        return Ok(());
+    }
 
     let mut table = comfy_table::Table::new();
     table.load_preset(crate::utils::TABLE_STYLE);
     table.set_header(vec!["Issue", "Task", "Duration"]);
     table.add_rows(entries.iter().map(|entry| {
         [
-            entry
-                .issue_number
-                .map(|n| fmt_issue_linked(n, &project.url))
-                .unwrap_or_else(|| "-".to_string()),
+            fmt_issue_cell(entry, project),
             entry.task_name.clone(),
             entry.duration.to_string(),
         ]
     }));
     println!("{table}");
 
-    if csv_to_clipboard {
-        use std::io::Write;
-        let csv = entries.iter().fold(Vec::new(), |mut csv, entry| {
-            writeln!(
-                &mut csv,
-                "{}{};{}",
-                entry
-                    .issue_number
-                    .map(|n| format!("[#{n}] "))
-                    .unwrap_or_default(),
-                entry.task_name.as_str(),
-                entry.duration.whole_hours(),
-            )
-            .unwrap();
-            csv
-        });
-        let csv = String::from_utf8(csv).unwrap();
-        println!();
-        let mut clipboard = arboard::Clipboard::new().unwrap();
-        clipboard.set_text(&csv).unwrap();
-        println!("{csv}")
-    }
+    let mut clipboard = arboard::Clipboard::new().unwrap();
+    clipboard.set_text(&csv).unwrap();
 
     Ok(())
+}
+
+/// Issue as shown in tables. Hyperlink escape codes are only emitted to a terminal
+fn fmt_issue_cell(entry: &LogEntryExpanded, project: &Project) -> String {
+    match entry.issue_number {
+        Some(n) if std::io::stdout().is_terminal() => fmt_issue_linked(n, &project.url),
+        Some(n) => format!("#{n}"),
+        None => "-".to_string(),
+    }
+}
+
+fn fmt_comment(comment: &comments::CommentExpanded) -> String {
+    format!("~ {} ~", comment.text)
+}
+
+/// Invoice format: `[#issue] Name;hours`, only whole hours are counted
+fn csv_by_task(entries: &[LogEntryExpanded]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{};{}\n",
+                csv_field(&csv_task(entry)),
+                entry.duration.whole_hours()
+            )
+        })
+        .collect()
+}
+
+/// `date;[#issue] Name;hours`, hours are decimal
+fn csv_by_day(rows: &[DisplayRow]) -> String {
+    rows.iter()
+        .map(|row| {
+            let (date, text, hours) = match row {
+                DisplayRow::LogEntry(entry) => {
+                    (entry.date, csv_task(entry), decimal_hours(entry.duration))
+                }
+                DisplayRow::Comment(comment) => (
+                    comment.date,
+                    fmt_comment(comment),
+                    comment.duration.map(decimal_hours).unwrap_or_default(),
+                ),
+            };
+            format!("{date};{};{hours}\n", csv_field(&text))
+        })
+        .collect()
+}
+
+fn csv_task(entry: &LogEntryExpanded) -> String {
+    match entry.issue_number {
+        Some(n) => format!("[#{n}] {}", entry.task_name),
+        None => entry.task_name.clone(),
+    }
+}
+
+/// Hours rounded to at most 2 decimal places, without trailing zeros
+fn decimal_hours(duration: Duration) -> String {
+    let hours = format!("{:.2}", duration.whole_minutes() as f64 / 60.0);
+    hours
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 pub fn get_by_day_expanded(
@@ -276,6 +331,80 @@ impl From<(DbLogEntry, Task)> for LogEntryExpanded {
             issue_number: task.issue,
             date: log.date,
             duration: Duration::minutes(log.duration_minutes as i64),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::Month;
+
+    fn entry(day: u8, issue: Option<i32>, name: &str, minutes: i64) -> LogEntryExpanded {
+        LogEntryExpanded {
+            task_id: TaskId(1),
+            task_name: name.to_string(),
+            issue_number: issue,
+            date: Date::from_calendar_date(2026, Month::December, day).unwrap(),
+            duration: Duration::minutes(minutes),
+        }
+    }
+
+    fn comment(day: u8, text: &str, minutes: Option<i64>) -> comments::CommentExpanded {
+        comments::CommentExpanded {
+            date: Date::from_calendar_date(2026, Month::December, day).unwrap(),
+            text: text.to_string(),
+            duration: minutes.map(Duration::minutes),
+        }
+    }
+
+    #[test]
+    fn by_task_csv() {
+        let entries = [
+            entry(1, Some(123), "Name", 7 * 60 + 30),
+            entry(1, None, "No issue, plain", 60),
+            entry(1, Some(1), "a;b", 60),
+            entry(1, None, "say \"hi\"", 0),
+        ];
+        assert_eq!(
+            csv_by_task(&entries),
+            "[#123] Name;7\n\
+             No issue, plain;1\n\
+             \"[#1] a;b\";1\n\
+             \"say \"\"hi\"\"\";0\n"
+        );
+        assert_eq!(csv_by_task(&[]), "");
+    }
+
+    #[test]
+    fn by_day_csv() {
+        let entries = [
+            entry(1, Some(123), "Name", 7 * 60 + 30),
+            entry(3, None, "Other", 8 * 60),
+        ];
+        let comments = [comment(1, "text", Some(30)), comment(2, "two\nlines", None)];
+        assert_eq!(
+            csv_by_day(&merge_entries_and_comments(&entries, &comments)),
+            "2026-12-01;[#123] Name;7.5\n\
+             2026-12-01;~ text ~;0.5\n\
+             2026-12-02;\"~ two\nlines ~\";\n\
+             2026-12-03;Other;8\n"
+        );
+    }
+
+    #[test]
+    fn decimal_hours_format() {
+        let data = [
+            (0, "0"),
+            (20, "0.33"),
+            (30, "0.5"),
+            (60, "1"),
+            (75, "1.25"),
+            (600, "10"),
+            (6000, "100"),
+        ];
+        for (minutes, expected) in data {
+            assert_eq!(decimal_hours(Duration::minutes(minutes)), expected);
         }
     }
 }

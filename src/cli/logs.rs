@@ -2,6 +2,7 @@ use super::common::{DateArgGroup, PeriodArgGroup, duration_value_parser};
 use crate::{Config, data, log_entries, projects, tasks};
 use clap::{Args, ValueEnum};
 use eyre::Result;
+use std::io::IsTerminal;
 use time::{Duration, OffsetDateTime};
 
 #[derive(Debug, Args)]
@@ -24,7 +25,10 @@ pub struct AddLogCmd {
 pub struct ShowCmd {
     /// Group entries by
     #[arg(long, required = false, default_value = "day")]
-    by: LogFormat,
+    by: GroupBy,
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t)]
+    format: OutputFormat,
     /// Period
     #[clap(flatten)]
     period: PeriodArgGroup,
@@ -34,7 +38,7 @@ pub struct ShowCmd {
 }
 
 #[derive(Debug, Default, Clone, Copy, ValueEnum)]
-pub enum LogFormat {
+pub enum GroupBy {
     #[default]
     #[clap(alias("date"))]
     Day,
@@ -42,14 +46,36 @@ pub enum LogFormat {
     Task,
 }
 
-impl std::str::FromStr for LogFormat {
+#[derive(Debug, Default, Clone, Copy, ValueEnum)]
+pub enum OutputFormat {
+    /// Table when printing to a terminal, CSV otherwise
+    #[default]
+    Auto,
+    /// Human-readable table
+    Table,
+    /// Semicolon-separated values without a header
+    Csv,
+}
+
+impl OutputFormat {
+    fn resolve(self, is_terminal: bool) -> log_entries::Format {
+        match self {
+            OutputFormat::Auto if is_terminal => log_entries::Format::Table,
+            OutputFormat::Auto => log_entries::Format::Csv,
+            OutputFormat::Table => log_entries::Format::Table,
+            OutputFormat::Csv => log_entries::Format::Csv,
+        }
+    }
+}
+
+impl std::str::FromStr for GroupBy {
     type Err = &'static str;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
-            "issue" => Ok(LogFormat::Task),
-            "day" => Ok(LogFormat::Day),
-            _ => Err("Unknown log format"),
+            "issue" => Ok(GroupBy::Task),
+            "day" => Ok(GroupBy::Day),
+            _ => Err("Unknown grouping"),
         }
     }
 }
@@ -93,13 +119,40 @@ impl ShowCmd {
 
         let project = projects::get_default_or_create_interactive(&mut conn)?;
 
+        let format = self.format.resolve(std::io::stdout().is_terminal());
+
         match self.by {
-            LogFormat::Day => {
-                log_entries::show_by_day(&mut conn, &project, period.as_ref(), self.comments)
+            GroupBy::Day => log_entries::show_by_day(
+                &mut conn,
+                &project,
+                period.as_ref(),
+                self.comments,
+                format,
+            ),
+            GroupBy::Task => {
+                log_entries::show_by_task(&mut conn, &project, period.as_ref(), format)
             }
-            LogFormat::Task => {
-                log_entries::show_by_task(&mut conn, &project, period.as_ref(), true)
-            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use log_entries::Format;
+
+    #[test]
+    fn output_format_resolution() {
+        let data = [
+            (OutputFormat::Auto, true, Format::Table),
+            (OutputFormat::Auto, false, Format::Csv),
+            (OutputFormat::Table, true, Format::Table),
+            (OutputFormat::Table, false, Format::Table),
+            (OutputFormat::Csv, true, Format::Csv),
+            (OutputFormat::Csv, false, Format::Csv),
+        ];
+        for (format, is_terminal, expected) in data {
+            assert_eq!(format.resolve(is_terminal), expected);
         }
     }
 }

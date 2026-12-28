@@ -1,6 +1,7 @@
 use console::Term;
 use eyre::{Error, Result, bail};
 use owo_colors::OwoColorize;
+use std::borrow::Cow;
 use std::str::FromStr;
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -79,4 +80,13 @@ where
 
 pub fn fmt_issue_linked(issue: i32, project_url: &str) -> String {
     format!("\u{1b}]8;;{project_url}/issues/{issue}\u{1b}\\#{issue}\u{1b}]8;;\u{1b}\\")
+}
+
+/// Quotes the field only if it contains characters that would break a `;`-separated row
+pub fn csv_field(field: &str) -> Cow<'_, str> {
+    if field.contains([';', '"', '\n', '\r']) {
+        Cow::Owned(format!("\"{}\"", field.replace('"', "\"\"")))
+    } else {
+        Cow::Borrowed(field)
+    }
 }
