@@ -92,7 +92,9 @@ pub fn parse(input: &str, trackers: &ProjectTrackers) -> Result<Issue> {
 fn describe_error(error: ResolveError) -> eyre::Report {
     let mut msg = error.to_string();
     if error.kind == ResolveErrorKind::NoTrackers {
-        msg.push_str(". Add a tracker to the project to link issues");
+        msg.push_str(
+            ". Add one with `wlog project tracker add <name> --url <template> --id-regex <regex>`",
+        );
         return eyre::eyre!(msg);
     }
     msg.push_str("\nProject trackers:");
