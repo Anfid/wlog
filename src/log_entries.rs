@@ -1,10 +1,11 @@
 use crate::comments;
+use crate::issues;
 use crate::projects::{Project, ProjectId};
 use crate::schedule;
 use crate::schema::log_entries;
 use crate::schema::tasks;
 use crate::tasks::{Task, TaskId};
-use crate::utils::{csv_field, fmt_issue_linked};
+use crate::utils::csv_field;
 use diesel::prelude::*;
 use diesel::upsert::excluded;
 use eyre::Result;
@@ -61,7 +62,7 @@ pub fn show_by_day(
     let rows = merge_entries_and_comments(&entries, &comment_entries);
 
     if format == Format::Csv {
-        print!("{}", csv_by_day(&rows));
+        print!("{}", csv_by_day(&rows, project));
         return Ok(());
     }
 
@@ -107,7 +108,7 @@ pub fn show_by_task(
     format: Format,
 ) -> Result<()> {
     let entries = get_by_task_expanded(conn, project.id, period)?;
-    let csv = csv_by_task(&entries);
+    let csv = csv_by_task(&entries, project);
 
     if format == Format::Csv {
         print!("{csv}");
@@ -134,11 +135,7 @@ pub fn show_by_task(
 
 /// Issue as shown in tables. Hyperlink escape codes are only emitted to a terminal
 fn fmt_issue_cell(entry: &LogEntryExpanded, project: &Project) -> String {
-    match entry.issue_number {
-        Some(n) if std::io::stdout().is_terminal() => fmt_issue_linked(n, &project.url),
-        Some(n) => format!("#{n}"),
-        None => "-".to_string(),
-    }
+    issues::table_cell(entry.issue_number, project, std::io::stdout().is_terminal())
 }
 
 fn fmt_comment(comment: &comments::CommentExpanded) -> String {
@@ -146,13 +143,13 @@ fn fmt_comment(comment: &comments::CommentExpanded) -> String {
 }
 
 /// Invoice format: `[#issue] Name;hours`, only whole hours are counted
-fn csv_by_task(entries: &[LogEntryExpanded]) -> String {
+fn csv_by_task(entries: &[LogEntryExpanded], project: &Project) -> String {
     entries
         .iter()
         .map(|entry| {
             format!(
                 "{};{}\n",
-                csv_field(&csv_task(entry)),
+                csv_field(&csv_task(entry, project)),
                 entry.duration.whole_hours()
             )
         })
@@ -160,13 +157,15 @@ fn csv_by_task(entries: &[LogEntryExpanded]) -> String {
 }
 
 /// `date;[#issue] Name;hours`, hours are decimal
-fn csv_by_day(rows: &[DisplayRow]) -> String {
+fn csv_by_day(rows: &[DisplayRow], project: &Project) -> String {
     rows.iter()
         .map(|row| {
             let (date, text, hours) = match row {
-                DisplayRow::LogEntry(entry) => {
-                    (entry.date, csv_task(entry), decimal_hours(entry.duration))
-                }
+                DisplayRow::LogEntry(entry) => (
+                    entry.date,
+                    csv_task(entry, project),
+                    decimal_hours(entry.duration),
+                ),
                 DisplayRow::Comment(comment) => (
                     comment.date,
                     fmt_comment(comment),
@@ -178,9 +177,9 @@ fn csv_by_day(rows: &[DisplayRow]) -> String {
         .collect()
 }
 
-fn csv_task(entry: &LogEntryExpanded) -> String {
+fn csv_task(entry: &LogEntryExpanded, project: &Project) -> String {
     match entry.issue_number {
-        Some(n) => format!("[#{n}] {}", entry.task_name),
+        Some(n) => format!("{} {}", issues::render(n, project).text, entry.task_name),
         None => entry.task_name.clone(),
     }
 }
@@ -340,6 +339,14 @@ mod tests {
     use super::*;
     use time::Month;
 
+    fn project() -> Project {
+        Project {
+            id: ProjectId(1),
+            url: "https://github.com/o/r".to_string(),
+            name: None,
+        }
+    }
+
     fn entry(day: u8, issue: Option<i32>, name: &str, minutes: i64) -> LogEntryExpanded {
         LogEntryExpanded {
             task_id: TaskId(1),
@@ -367,13 +374,13 @@ mod tests {
             entry(1, None, "say \"hi\"", 0),
         ];
         assert_eq!(
-            csv_by_task(&entries),
+            csv_by_task(&entries, &project()),
             "[#123] Name;7\n\
              No issue, plain;1\n\
              \"[#1] a;b\";1\n\
              \"say \"\"hi\"\"\";0\n"
         );
-        assert_eq!(csv_by_task(&[]), "");
+        assert_eq!(csv_by_task(&[], &project()), "");
     }
 
     #[test]
@@ -384,7 +391,7 @@ mod tests {
         ];
         let comments = [comment(1, "text", Some(30)), comment(2, "two\nlines", None)];
         assert_eq!(
-            csv_by_day(&merge_entries_and_comments(&entries, &comments)),
+            csv_by_day(&merge_entries_and_comments(&entries, &comments), &project()),
             "2026-12-01;[#123] Name;7.5\n\
              2026-12-01;~ text ~;0.5\n\
              2026-12-02;\"~ two\nlines ~\";\n\

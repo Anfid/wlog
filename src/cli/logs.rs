@@ -1,5 +1,5 @@
 use super::common::{DateArgGroup, PeriodArgGroup, duration_value_parser};
-use crate::{Config, data, log_entries, projects, tasks};
+use crate::{Config, data, issues, log_entries, projects, tasks};
 use clap::{Args, ValueEnum};
 use eyre::Result;
 use std::io::IsTerminal;
@@ -15,7 +15,7 @@ pub struct AddLogCmd {
     date: DateArgGroup,
     /// Link issue number
     #[arg(short, long)]
-    issue: Option<i32>,
+    issue: Option<String>,
     /// Task name
     #[arg(long)]
     name: Option<String>,
@@ -90,12 +90,16 @@ impl AddLogCmd {
         let date = self.date.to_date(&config, now)?;
         let project = projects::get_default_or_create_interactive(&mut conn)?;
 
-        let issue = tasks::get_or_create_interactive(
-            &mut conn,
-            project.id,
-            self.issue,
-            self.name.as_deref(),
-        )?;
+        let issue = self
+            .issue
+            .map(|input| {
+                issues::parse(&input, &project)
+                    .map_err(|e| eyre::eyre!("invalid value '{input}' for '--issue <ISSUE>': {e}"))
+            })
+            .transpose()?;
+
+        let issue =
+            tasks::get_or_create_interactive(&mut conn, &project, issue, self.name.as_deref())?;
 
         let entry = log_entries::LogEntry {
             date,

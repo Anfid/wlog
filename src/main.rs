@@ -5,6 +5,7 @@ mod cli;
 mod comments;
 mod config;
 mod data;
+mod issues;
 mod log_entries;
 mod projects;
 mod schedule;

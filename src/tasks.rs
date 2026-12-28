@@ -1,8 +1,9 @@
-use std::fmt::Write;
+use std::io::IsTerminal;
 
+use crate::issues;
 use crate::projects::{Project, ProjectId};
 use crate::schema::tasks;
-use crate::utils::{fmt_issue_linked, prompt, prompt_opt, yn_prompt};
+use crate::utils::{prompt, prompt_opt, yn_prompt};
 use diesel::deserialize::{FromSql, FromSqlRow};
 use diesel::expression::AsExpression;
 use diesel::prelude::*;
@@ -26,20 +27,21 @@ pub struct Task {
 
 pub fn get_or_create_interactive(
     conn: &mut SqliteConnection,
-    project: ProjectId,
+    project: &Project,
     issue: Option<i32>,
     name: Option<&str>,
 ) -> Result<TaskId> {
+    let project_id = project.id;
     match (issue, name) {
         (None, None) => create_interactive(conn, project, None),
         (None, Some(name)) => {
-            if let Some(task) = get_by_name(conn, project, name)? {
+            if let Some(task) = get_by_name(conn, project_id, name)? {
                 Ok(task)
             } else {
                 new_task(
                     conn,
                     NewTask {
-                        project_id: project,
+                        project_id,
                         issue: None,
                         name,
                     },
@@ -47,7 +49,7 @@ pub fn get_or_create_interactive(
             }
         }
         (Some(issue), None) => {
-            if let Some(task) = get_by_issue(conn, project, issue)? {
+            if let Some(task) = get_by_issue(conn, project_id, issue)? {
                 Ok(task)
             } else {
                 create_interactive(conn, project, Some(issue))
@@ -56,7 +58,7 @@ pub fn get_or_create_interactive(
         (Some(issue), Some(name)) => {
             let task = tasks::table
                 .select(tasks::id)
-                .filter(tasks::project_id.eq(project.0))
+                .filter(tasks::project_id.eq(project_id.0))
                 .filter(tasks::issue.eq(&issue))
                 .filter(tasks::name.eq(name))
                 .first(conn)
@@ -67,7 +69,7 @@ pub fn get_or_create_interactive(
                 new_task(
                     conn,
                     NewTask {
-                        project_id: project,
+                        project_id,
                         name,
                         issue: Some(issue),
                     },
@@ -79,18 +81,19 @@ pub fn get_or_create_interactive(
 
 pub fn create_interactive(
     conn: &mut SqliteConnection,
-    project: ProjectId,
+    project: &Project,
     issue: Option<i32>,
 ) -> Result<TaskId> {
     let task_name: String = prompt("Task name")?;
-    let issue_number = if issue.is_none() {
-        prompt_opt("Issue number")?
-    } else {
-        issue
+    let issue_number = match issue {
+        Some(issue) => Some(issue),
+        None => prompt_opt::<String>("Issue number")?
+            .map(|input| issues::parse(&input, project))
+            .transpose()?,
     };
 
     let task = NewTask {
-        project_id: project,
+        project_id: project.id,
         name: task_name.as_ref(),
         issue: issue_number,
     };
@@ -114,7 +117,7 @@ pub fn list(conn: &mut SqliteConnection, project: &Project) -> Result<()> {
         .select(Task::as_select())
         .get_results(conn)?;
 
-    print_task_list(&project.url, &tasks);
+    print_task_list(project, &tasks);
 
     Ok(())
 }
@@ -125,7 +128,7 @@ pub fn search_interactive(conn: &mut SqliteConnection, project: &Project) -> Res
         .select(Task::as_select())
         .get_results(conn)?;
 
-    let out = pick_task_list(tasks).unwrap();
+    let out = pick_task_list(project, tasks).unwrap();
     println!("{out:?}");
 
     Ok(())
@@ -145,7 +148,7 @@ pub fn search(conn: &mut SqliteConnection, project: &Project, query: String) -> 
         .filter(tasks::name.like(query))
         .get_results(conn)?;
 
-    print_task_list(&project.url, &tasks);
+    print_task_list(project, &tasks);
 
     Ok(())
 }
@@ -163,7 +166,7 @@ pub fn update(
         .get_result(conn)?;
 
     eprintln!("{} Task has been updated", "Success:".green().bold());
-    print_task_list(&project.url, &[task]);
+    print_task_list(project, &[task]);
 
     Ok(())
 }
@@ -207,35 +210,35 @@ fn get_by_name(
         .map_err(Into::into)
 }
 
-fn print_task_list(project_url: &str, tasks: &[Task]) {
+fn print_task_list(project: &Project, tasks: &[Task]) {
+    let hyperlink = std::io::stdout().is_terminal();
     let mut table = comfy_table::Table::new();
     table.load_preset(crate::utils::TABLE_STYLE);
     table.set_header(["ID", "Issue", "Name"]);
     table.add_rows(tasks.iter().map(|task| {
         [
             task.id.0.to_string(),
-            task.issue
-                .map(|i| fmt_issue_linked(i, project_url))
-                .unwrap_or("-".to_string()),
+            issues::table_cell(task.issue, project, hyperlink),
             task.name.clone(),
         ]
     }));
     println!("{table}");
 }
 
-fn pick_task_list(tasks: Vec<Task>) -> eyre::Result<skim::SkimOutput> {
-    skim::Skim::run_items(skim::SkimOptions::default(), tasks)
+fn pick_task_list(project: &Project, tasks: Vec<Task>) -> eyre::Result<skim::SkimOutput> {
+    let items = tasks.iter().map(|task| picker_text(task, project));
+    skim::Skim::run_items(skim::SkimOptions::default(), items)
 }
 
-impl skim::SkimItem for Task {
-    fn text(&self) -> std::borrow::Cow<'_, str> {
-        let mut txt = String::new();
-        write!(&mut txt, "{} - ", self.id.0).unwrap();
-        if let Some(i) = self.issue {
-            write!(&mut txt, "[#{i}] ").unwrap();
-        }
-        write!(&mut txt, "{}", self.name).unwrap();
-        txt.into()
+fn picker_text(task: &Task, project: &Project) -> String {
+    match task.issue {
+        Some(i) => format!(
+            "{} - {} {}",
+            task.id.0,
+            issues::render(i, project).text,
+            task.name
+        ),
+        None => format!("{} - {}", task.id.0, task.name),
     }
 }
 

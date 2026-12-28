@@ -1,4 +1,4 @@
-use crate::{Config, data, projects, tasks};
+use crate::{Config, data, issues, projects, tasks};
 use clap::Subcommand;
 use eyre::Result;
 
@@ -11,7 +11,7 @@ pub enum TaskCmd {
         #[arg(long = "set-name")]
         name: Option<String>,
         #[arg(long = "set-issue", group = "issue_value")]
-        issue: Option<i32>,
+        issue: Option<String>,
         #[arg(long = "remove-issue", group = "issue_value")]
         no_issue: bool,
     },
@@ -35,6 +35,13 @@ impl TaskCmd {
                 no_issue,
                 name,
             } => {
+                let issue = issue
+                    .map(|input| {
+                        issues::parse(&input, &project).map_err(|e| {
+                            eyre::eyre!("invalid value '{input}' for '--set-issue <ISSUE>': {e}")
+                        })
+                    })
+                    .transpose()?;
                 let issue = issue.map(Some).or_else(|| no_issue.then_some(None));
                 tasks::update(
                     &mut conn,
