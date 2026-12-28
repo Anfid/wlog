@@ -1,6 +1,7 @@
 use super::common::{date_value_parser, weekday_value_parser};
 use crate::schedule::{ScheduleLog, WeekBasedSchedule};
-use crate::{Config, data, projects, schedule};
+use crate::issue_resolver::Tracker;
+use crate::{Config, data, projects, schedule, trackers};
 use clap::Subcommand;
 use eyre::{Result, bail};
 use owo_colors::OwoColorize;
@@ -14,6 +15,33 @@ pub enum ProjectCmd {
     List,
     /// Pick a default project
     Default,
+    /// Manage issue trackers of the default project
+    #[command(subcommand)]
+    Tracker(TrackerCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrackerCmd {
+    /// Add an issue tracker
+    Add {
+        /// Unique within the project, used as the `<name>:` prefix of issue input
+        name: String,
+        /// Issue URL template, `{id}` is replaced with the issue ID
+        #[arg(long)]
+        url: String,
+        /// Regex that must match the whole issue input. Capture group 1, if any, is the
+        /// issue ID. Without it the tracker is retired and accepts no input
+        #[arg(long)]
+        id: Option<String>,
+        /// Issue display template [default: {id}]
+        #[arg(long)]
+        display: Option<String>,
+        /// Make this the default tracker, replacing the previous one
+        #[arg(long)]
+        default: bool,
+    },
+    /// List issue trackers
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -46,6 +74,48 @@ impl ProjectCmd {
             }
             ProjectCmd::List => projects::list_all(&mut conn),
             ProjectCmd::Default => projects::set_default_interactive(&mut conn),
+            ProjectCmd::Tracker(cmd) => {
+                let project = projects::get_default_or_create_interactive(&mut conn)?;
+                cmd.dispatch(&mut conn, project.id)
+            }
+        }
+    }
+}
+
+impl TrackerCmd {
+    fn dispatch(
+        self,
+        conn: &mut diesel::SqliteConnection,
+        project: projects::ProjectId,
+    ) -> Result<()> {
+        match self {
+            TrackerCmd::Add {
+                name,
+                url,
+                id,
+                display,
+                default,
+            } => {
+                let retired = id.is_none();
+                let tracker = Tracker {
+                    is_default: default,
+                    ..Tracker::new(name, url, id, display)
+                };
+                trackers::add(conn, project, &tracker)?;
+                eprintln!(
+                    "{} Tracker '{}' added",
+                    "Success:".green().bold(),
+                    tracker.name
+                );
+                if retired {
+                    eprintln!(
+                        "{} The tracker has no ID regex, so it's retired and accepts no issues",
+                        "Warning:".yellow().bold()
+                    );
+                }
+                Ok(())
+            }
+            TrackerCmd::List => trackers::list(conn, project),
         }
     }
 }

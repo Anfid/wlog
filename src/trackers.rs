@@ -1,6 +1,6 @@
 //! Issue trackers as stored in the database
 
-use crate::issue_resolver::Tracker;
+use crate::issue_resolver::{self, Tracker};
 use crate::projects::ProjectId;
 use crate::schema::trackers;
 use diesel::deserialize::{FromSql, FromSqlRow};
@@ -8,7 +8,7 @@ use diesel::expression::AsExpression;
 use diesel::prelude::*;
 use diesel::serialize::ToSql;
 use diesel::sqlite::Sqlite;
-use eyre::Result;
+use eyre::{Result, bail};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, AsExpression, FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::Integer)]
@@ -71,6 +71,57 @@ impl ProjectTrackers {
             .expect("tracker belongs to this project");
         self.ids[index]
     }
+}
+
+/// Adds a tracker to a project. A new default replaces the previous one
+pub fn add(conn: &mut SqliteConnection, project: ProjectId, tracker: &Tracker) -> Result<()> {
+    issue_resolver::validate(tracker)?;
+    conn.immediate_transaction(|conn| {
+        let name_taken = diesel::select(diesel::dsl::exists(
+            trackers::table
+                .filter(trackers::project_id.eq(project.0))
+                .filter(trackers::name.eq(&tracker.name)),
+        ))
+        .get_result(conn)?;
+        if name_taken {
+            bail!("Project already has a tracker named '{}'", tracker.name);
+        }
+        if tracker.is_default {
+            diesel::update(trackers::table.filter(trackers::project_id.eq(project.0)))
+                .set(trackers::is_default.eq(false))
+                .execute(conn)?;
+        }
+        diesel::insert_into(trackers::table)
+            .values((
+                trackers::project_id.eq(project.0),
+                trackers::name.eq(&tracker.name),
+                trackers::url_template.eq(&tracker.url_template),
+                trackers::id_regex.eq(&tracker.id_regex),
+                trackers::display_template.eq(&tracker.display_template),
+                trackers::is_default.eq(tracker.is_default),
+            ))
+            .execute(conn)?;
+        Ok(())
+    })
+}
+
+/// Prints all trackers of a project
+pub fn list(conn: &mut SqliteConnection, project: ProjectId) -> Result<()> {
+    let trackers = ProjectTrackers::load(conn, project)?;
+    let mut table = comfy_table::Table::new();
+    table.load_preset(crate::utils::TABLE_STYLE);
+    table.set_header(vec![" ", "Name", "URL template", "ID regex", "Display"]);
+    for tracker in trackers.trackers() {
+        table.add_row(vec![
+            if tracker.is_default { "*" } else { " " },
+            &tracker.name,
+            &tracker.url_template,
+            tracker.id_regex.as_deref().unwrap_or("<retired>"),
+            &tracker.display_template,
+        ]);
+    }
+    println!("{table}");
+    Ok(())
 }
 
 /// URL templates of the default trackers, by project

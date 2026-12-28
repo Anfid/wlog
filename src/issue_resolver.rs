@@ -98,23 +98,27 @@ impl fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
-// Used once trackers can be added and edited from the CLI
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidateError {
+    EmptyName,
     NameContainsColon,
     UrlTemplateWithoutId,
     InvalidRegex(regex::Error),
+    RetiredDefault,
 }
 
 impl fmt::Display for ValidateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyName => write!(f, "Tracker name must not be empty"),
             Self::NameContainsColon => write!(f, "Tracker name must not contain ':'"),
             Self::UrlTemplateWithoutId => {
                 write!(f, "Tracker URL template must contain '{ID_PLACEHOLDER}'")
             }
             Self::InvalidRegex(error) => write!(f, "Invalid tracker ID regex: {error}"),
+            Self::RetiredDefault => {
+                write!(f, "A retired tracker (one without an ID regex) can't be the default")
+            }
         }
     }
 }
@@ -195,9 +199,10 @@ pub fn render(tracker: &Tracker, id: &str) -> RenderedIssue {
 /// Checks a tracker definition before it's saved.
 ///
 /// Name uniqueness within the project is up to the caller.
-// Used once trackers can be added and edited from the CLI
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn validate(tracker: &Tracker) -> Result<(), ValidateError> {
+    if tracker.name.is_empty() {
+        return Err(ValidateError::EmptyName);
+    }
     if tracker.name.contains(':') {
         return Err(ValidateError::NameContainsColon);
     }
@@ -206,6 +211,8 @@ pub fn validate(tracker: &Tracker) -> Result<(), ValidateError> {
     }
     if let Some(id_regex) = &tracker.id_regex {
         compile_id_regex(id_regex).map_err(ValidateError::InvalidRegex)?;
+    } else if tracker.is_default {
+        return Err(ValidateError::RetiredDefault);
     }
     Ok(())
 }
@@ -451,6 +458,7 @@ mod tests {
             ("linear", url, Some(LINEAR_REGEX), "ok"),
             ("retired", url, None, "ok"),
             ("a:b", url, Some(r"\d+"), "name"),
+            ("", url, Some(r"\d+"), "empty"),
             ("a", "https://x.test/", Some(r"\d+"), "url"),
             ("a", "https://x.test/{ID}", None, "url"),
             ("a", url, Some("("), "regex"),
@@ -463,11 +471,19 @@ mod tests {
             };
             let actual = match validate(&tracker) {
                 Ok(()) => "ok",
+                Err(ValidateError::EmptyName) => "empty",
                 Err(ValidateError::NameContainsColon) => "name",
                 Err(ValidateError::UrlTemplateWithoutId) => "url",
                 Err(ValidateError::InvalidRegex(_)) => "regex",
+                Err(ValidateError::RetiredDefault) => "retired default",
             };
             assert_eq!(actual, expected, "tracker: {tracker:?}");
         }
+
+        assert_eq!(validate(&default_tracker("a", Some(r"\d+"))), Ok(()));
+        assert_eq!(
+            validate(&default_tracker("a", None)),
+            Err(ValidateError::RetiredDefault)
+        );
     }
 }
